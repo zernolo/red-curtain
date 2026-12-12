@@ -239,8 +239,76 @@ class DramaAdapter:
                     if frames.numel() == 0:
                         continue
                     codes = frames[:,1:].T.contiguous()
-                    if codes.shape[0] != 10 or (codes < 0).any() or (codes[0] >= 4096).any() or (codes[1:] >= 1024).any():
-                        raise RuntimeError("Drama 3 generated invalid DAC codebook indices")
+                    invalid = (codes.shape[0] != 10 or (codes < 0).any()
+                               or (codes[0] >= 4096).any() or (codes[1:] >= 1024).any())
+                    if invalid:
+                        # Diagnostic-only branch: do not alter generated tensors, sampling,
+                        # retries or control flow. Collect a compact snapshot only on failure.
+                        diagnostic = {
+                            "part": index,
+                            "parts_total": len(parts),
+                            "part_characters": len(SPEAKER_TAG_PATTERN.sub("", part)),
+                            "completed_parts_before_error": len(part_codes),
+                            "finish_reason": reason,
+                            "frame_limit": limits[-1],
+                            "sampling": {
+                                "seed": seed,
+                                "temperature": temperature,
+                                "top_p": top_p,
+                                "top_k": top_k or NO_TOP_K,
+                            },
+                            "frames": {
+                                "shape": list(frames.shape),
+                                "dtype": str(frames.dtype),
+                                "device": str(frames.device),
+                            },
+                            "codes": {
+                                "shape": list(codes.shape),
+                                "dtype": str(codes.dtype),
+                                "device": str(codes.device),
+                                "expected_codebooks": 10,
+                                "valid_ranges": {"row_0": "[0,4096)", "rows_1_9": "[0,1024)"},
+                            },
+                        }
+                        try:
+                            if codes.ndim == 2 and codes.shape[0] == 10 and codes.shape[1] > 0:
+                                limits_by_row = [4096] + [1024] * 9
+                                mask = ((codes < 0) | (codes >= codes.new_tensor(
+                                    limits_by_row).reshape(10, 1)))
+                                diagnostic["codes"]["invalid_count"] = int(mask.sum().item())
+                                diagnostic["codes"]["rows"] = [
+                                    {"row": row,
+                                     "min": codes[row].min().item(),
+                                     "max": codes[row].max().item(),
+                                     "upper_exclusive": limits_by_row[row]}
+                                    for row in range(10)
+                                ]
+                                positions = torch.nonzero(mask, as_tuple=False)[:12].detach().cpu()
+                                diagnostic["codes"]["invalid_examples"] = [
+                                    {"row": int(row), "frame": int(frame),
+                                     "value": codes[row, frame].item()}
+                                    for row, frame in positions.tolist()
+                                ]
+                                if frames.ndim == 2 and frames.shape[1] == 11:
+                                    invalid_frames = {int(frame) for _, frame in positions.tolist()}
+                                    context_frames = sorted({
+                                        neighbor
+                                        for frame in invalid_frames
+                                        for neighbor in range(max(0, frame - 2),
+                                                              min(frames.shape[0], frame + 3))
+                                    })
+                                    diagnostic["frames"]["invalid_context"] = [
+                                        {"frame": frame,
+                                         "tokens": frames[frame].detach().cpu().tolist()}
+                                        for frame in context_frames
+                                    ]
+                        except Exception as diagnostic_error:
+                            # A diagnostic failure must never mask the original DAC error.
+                            diagnostic["diagnostic_collection_error"] = (
+                                f"{type(diagnostic_error).__name__}: {diagnostic_error}")
+                        detail = json.dumps(diagnostic, ensure_ascii=True, separators=(",", ":"))
+                        raise RuntimeError(
+                            "Drama 3 generated invalid DAC codebook indices; diagnostic=" + detail)
                     if context:
                         history.push(part, codes)
                     part_codes.append(codes)

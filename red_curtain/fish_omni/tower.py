@@ -380,9 +380,14 @@ class FishOmniAudioDecoder(nn.Module):
         codes = [c0]
         for layer, head in zip(self.residual_layers, self.codebook_heads):
             hidden = layer(hidden, codes[-1], semantic, positions)
+            # DAC residual codebooks contain 1024 entries; only codebook 0 uses 4096.
+            residual_logits = head(hidden)
+            if residual_logits.shape[-1] < 1024:
+                raise ValueError("Drama 3 residual head has fewer than 1024 logits")
             codes.append(
                 sample_top_k_top_p(
-                    head(hidden), temperature, top_k, top_p, check_finite=check_finite
+                    residual_logits[..., :1024], temperature, top_k, top_p,
+                    check_finite=check_finite,
                 )
             )
         return torch.stack((main, *codes), dim=-1)
